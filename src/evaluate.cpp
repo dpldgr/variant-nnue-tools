@@ -36,6 +36,7 @@
 #include "pawns.h"
 #include "thread.h"
 #include "timeman.h"
+#include "tt.h"
 #include "uci.h"
 #include "incbin/incbin.h"
 
@@ -82,7 +83,9 @@ namespace Eval {
     }
   }
 
-  /// NNUE::init() tries to load a NNUE network at startup time, or when the engine
+  namespace NNUE {
+
+  /// Load an NNUE network at startup or when the engine
   /// receives a UCI command "setoption name EvalFile value nn-[a-z0-9]{12}.nnue"
   /// The name of the NNUE network is always retrieved from the EvalFile option.
   /// We search the given network in three locations: internally (the default
@@ -90,7 +93,7 @@ namespace Eval {
   /// in the engine directory. Distro packagers may define the DEFAULT_NNUE_DIRECTORY
   /// variable to have the engine search in a special directory in their distro.
 
-  void NNUE::init() {
+  static void load_selected_eval() {
 
     useNNUE = nnue_mode_from_option(Options["Use NNUE"]);
     if (useNNUE == UseNNUEMode::False)
@@ -116,7 +119,12 @@ namespace Eval {
     if (useNNUE == UseNNUEMode::False)
         return;
 
-    currentNnueVariant = variants.find(variant)->second;
+    const Variant* selectedVariant = variants.find(variant)->second;
+    if (currentNnueVariant == selectedVariant && eval_file_loaded == eval_file)
+        return;
+
+    eval_file_loaded.clear();
+    currentNnueVariant = nullptr;
 
     #if defined(DEFAULT_NNUE_DIRECTORY)
     #define stringify2(x) #x
@@ -127,38 +135,57 @@ namespace Eval {
     #endif
 
     for (string directory : dirs)
-        if (eval_file_loaded != eval_file)
+    {
+        if (directory != "<internal>")
         {
-            if (directory != "<internal>")
+            ifstream stream(directory + eval_file, ios::binary);
+            if (load_eval(eval_file, stream, *selectedVariant, variant == "courier"))
             {
-                ifstream stream(directory + eval_file, ios::binary);
-                if (load_eval(eval_file, stream))
-                    eval_file_loaded = eval_file;
-            }
-
-            if (directory == "<internal>" && eval_file == EvalFileDefaultName)
-            {
-                // C++ way to prepare a buffer for a memory stream
-                class MemoryBuffer : public basic_streambuf<char> {
-                    public: MemoryBuffer(char* p, size_t n) { setg(p, p, p + n); setp(p, p + n); }
-                };
-
-                MemoryBuffer buffer(const_cast<char*>(reinterpret_cast<const char*>(gEmbeddedNNUEData)),
-                                    size_t(gEmbeddedNNUESize));
-
-                istream stream(&buffer);
-                if (load_eval(eval_file, stream))
-                    eval_file_loaded = eval_file;
+                eval_file_loaded = eval_file;
+                return;
             }
         }
+
+        if (directory == "<internal>" && eval_file == EvalFileDefaultName)
+        {
+            // Prepare a memory stream over the embedded network.
+            class MemoryBuffer : public basic_streambuf<char> {
+                public: MemoryBuffer(char* p, size_t n) { setg(p, p, p + n); setp(p, p + n); }
+            };
+            MemoryBuffer buffer(const_cast<char*>(reinterpret_cast<const char*>(gEmbeddedNNUEData)),
+                                size_t(gEmbeddedNNUESize));
+            istream stream(&buffer);
+            if (load_eval(eval_file, stream, *selectedVariant))
+            {
+                eval_file_loaded = eval_file;
+                return;
+            }
+        }
+    }
+  }
+
+  void init() {
+    if (!Threads.empty())
+        Threads.main()->wait_for_search_finished();
+
+    const auto previousMode = useNNUE;
+    const auto previousFile = eval_file_loaded;
+    const auto* previousVariant = currentNnueVariant;
+    load_selected_eval();
+    if (!Threads.empty() && (   previousMode != useNNUE || previousFile != eval_file_loaded
+                            || previousVariant != currentNnueVariant))
+    {
+        TT.clear();
+        Threads.clear();
+    }
   }
 
   /// NNUE::verify() verifies that the last net used was loaded successfully
-  void NNUE::verify() {
+  void verify() {
 
     string eval_file = string(Options["EvalFile"]);
 
-    if (useNNUE != UseNNUEMode::False && eval_file.find(eval_file_loaded) == string::npos)
+    if (useNNUE != UseNNUEMode::False && eval_file_loaded.empty())
     {
         UCI::OptionsMap defaults;
         UCI::init(defaults);
@@ -186,6 +213,7 @@ namespace Eval {
             sync_cout << "info string classical evaluation enabled" << sync_endl;
     }
   }
+  } // namespace NNUE
 }
 
 namespace Trace {

@@ -40,6 +40,7 @@ class InputSlice {
 
   // Size of forward propagation buffer used from the input layer to this layer
   static constexpr std::size_t BufferSize = 0;
+  static constexpr std::size_t SerializedSize = 0;
 
   // Hash value embedded in the evaluation file
   static constexpr std::uint32_t get_hash_value() {

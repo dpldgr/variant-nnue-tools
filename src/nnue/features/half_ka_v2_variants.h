@@ -42,7 +42,8 @@ namespace Stockfish::Eval::NNUE::Features {
     static Square orient(Color perspective, Square s, const Position& pos);
 
     // Index of a feature for a given king position and another piece on some square
-    static IndexType make_index(Color perspective, Square s, Piece pc, Square ksq, const Position& pos);
+    static IndexType make_index(Color perspective, Square s, Piece pc, Square ksq,
+                                const Position& pos, bool singleKingBucket);
 
     // Index of a feature for a given king position and another piece in hand
     static IndexType make_index(Color perspective, int handCount, Piece pc, Square ksq, const Position& pos);
@@ -57,10 +58,6 @@ namespace Stockfish::Eval::NNUE::Features {
     // Number of feature dimensions
     static constexpr IndexType Dimensions = static_cast<IndexType>(SQUARE_NB) * static_cast<IndexType>(SQUARE_NB) * 19;
 
-    static IndexType get_dimensions() {
-      return currentNnueVariant->nnueDimensions;
-    }
-
     // Maximum number of simultaneously active features.
     static constexpr IndexType MaxActiveDimensions = 128;
 
@@ -68,7 +65,8 @@ namespace Stockfish::Eval::NNUE::Features {
     static void append_active_indices(
       const Position& pos,
       Color perspective,
-      ValueListInserter<IndexType> active);
+      ValueListInserter<IndexType> active,
+      bool singleKingBucket);
 
     // Get a list of indices for recently changed features
     static void append_changed_indices(
@@ -77,7 +75,8 @@ namespace Stockfish::Eval::NNUE::Features {
       Color perspective,
       ValueListInserter<IndexType> removed,
       ValueListInserter<IndexType> added,
-      const Position& pos);
+      const Position& pos,
+      bool singleKingBucket);
 
     // Returns the cost of updating one perspective, the most costly one.
     // Assumes no refresh needed.

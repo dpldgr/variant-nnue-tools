@@ -1701,8 +1701,8 @@ void Position::do_move(Move m, StateInfo& newSt, bool givesCheck) {
       ++st->countingPly;
 
   // Used by NNUE
-  st->accumulator.computed[WHITE] = false;
-  st->accumulator.computed[BLACK] = false;
+  st->accumulator.computedForNetwork[WHITE] = 0;
+  st->accumulator.computedForNetwork[BLACK] = 0;
   auto& dp = st->dirtyPiece;
   dp.dirty_num = 1;
 
@@ -2475,8 +2475,8 @@ void Position::do_null_move(StateInfo& newSt) {
   // Used by NNUE
   st->dirtyPiece.dirty_num = 0;
   st->dirtyPiece.piece[0] = NO_PIECE; // Avoid checks in UpdateAccumulator()
-  st->accumulator.computed[WHITE] = false;
-  st->accumulator.computed[BLACK] = false;
+  st->accumulator.computedForNetwork[WHITE] = 0;
+  st->accumulator.computedForNetwork[BLACK] = 0;
 
   while (st->epSquares)
       st->key ^= Zobrist::enpassant[file_of(pop_lsb(st->epSquares))];

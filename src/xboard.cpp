@@ -17,6 +17,7 @@
 */
 
 #include <iostream>
+#include <iterator>
 #include <string>
 
 #include "evaluate.h"

@@ -41,6 +41,8 @@ namespace Stockfish::Eval::NNUE::Layers {
     static constexpr IndexType OutputDimensions = OutDims;
     static constexpr IndexType PaddedInputDimensions =
         ceil_to_multiple<IndexType>(InputDimensions, MaxSimdWidth);
+    static constexpr std::size_t SerializedSize = PreviousLayer::SerializedSize
+        + OutputDimensions * (sizeof(OutputType) + PaddedInputDimensions * sizeof(std::int8_t));
 #if defined (USE_AVX512)
     static constexpr const IndexType OutputSimdWidth = SimdWidth / 2;
 #elif defined (USE_SSSE3)

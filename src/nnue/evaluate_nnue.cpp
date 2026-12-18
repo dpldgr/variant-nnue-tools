@@ -43,6 +43,7 @@ namespace Stockfish::Eval::NNUE {
   // Evaluation function file name
   std::string fileName;
   std::string netDescription;
+  std::uint64_t networkGeneration = 0;
 
   namespace Detail {
 
@@ -91,7 +92,8 @@ namespace Stockfish::Eval::NNUE {
   }
 
   // Read network header
-  bool read_header(std::istream& stream, std::uint32_t* hashValue, std::string* desc)
+  bool read_header(std::istream& stream, std::uint32_t* hashValue, std::string* desc,
+                   std::streamoff fileSize)
   {
     std::uint32_t version, size;
 
@@ -99,6 +101,8 @@ namespace Stockfish::Eval::NNUE {
     *hashValue  = read_little_endian<std::uint32_t>(stream);
     size        = read_little_endian<std::uint32_t>(stream);
     if (!stream || version != Version) return false;
+    if (fileSize && std::streamoff(size) > fileSize - std::streamoff(stream.tellg()))
+      return false;
     desc->resize(size);
     stream.read(&(*desc)[0], size);
     return !stream.fail();
@@ -116,10 +120,6 @@ namespace Stockfish::Eval::NNUE {
 
   // Read network parameters
   bool read_parameters(std::istream& stream) {
-
-    std::uint32_t hashValue;
-    if (!read_header(stream, &hashValue, &netDescription)) return false;
-    if (hashValue != HashValue) return false;
     if (!Detail::read_parameters(stream, *featureTransformer)) return false;
     for (std::size_t i = 0; i < LayerStacks; ++i)
       if (!Detail::read_parameters(stream, *(network[i]))) return false;
@@ -338,16 +338,16 @@ namespace Stockfish::Eval::NNUE {
           auto st = pos.state();
 
           pos.remove_piece(sq);
-          st->accumulator.computed[WHITE] = false;
-          st->accumulator.computed[BLACK] = false;
+          st->accumulator.computedForNetwork[WHITE] = 0;
+          st->accumulator.computedForNetwork[BLACK] = 0;
 
           Value eval = evaluate(pos);
           eval = pos.side_to_move() == WHITE ? eval : -eval;
           v = base - eval;
 
           pos.put_piece(pc, sq, isPromoted, unpromotedPc);
-          st->accumulator.computed[WHITE] = false;
-          st->accumulator.computed[BLACK] = false;
+          st->accumulator.computedForNetwork[WHITE] = 0;
+          st->accumulator.computedForNetwork[BLACK] = 0;
         }
 
         writeSquare(f, r, pc, v);
@@ -393,11 +393,57 @@ namespace Stockfish::Eval::NNUE {
 
 
   // Load eval, from a file stream or a memory stream
-  bool load_eval(std::string name, std::istream& stream) {
+  bool load_eval(const std::string& name, std::istream& stream, const Variant& variant,
+                 bool allowSingleKingBucket) {
 
+    fileName.clear();
+    if (!stream)
+      return false;
+    std::streamoff fileSize = 0;
+    if (allowSingleKingBucket)
+    {
+      stream.seekg(0, std::ios::end);
+      fileSize = stream.tellg();
+      stream.seekg(0);
+      if (fileSize <= 0)
+        return false;
+    }
+
+    std::uint32_t hashValue;
+    std::string description;
+    if (!read_header(stream, &hashValue, &description, fileSize) || hashValue != HashValue)
+      return false;
+
+    IndexType rows = variant.nnueDimensions;
+    bool singleKingBucket = false;
+    if (allowSingleKingBucket)
+    {
+      // The supported Courier files share the same hashes. Their row counts differ.
+      const IndexType singleRows = 2 * popcount(variant.pieceTypes)
+                                 * (variant.maxFile + 1) * (variant.maxRank + 1);
+      const std::streamoff payloadSize = fileSize - std::streamoff(stream.tellg());
+      const auto expected_size = [](IndexType count) {
+        return std::streamoff(sizeof(std::uint32_t) + FeatureTransformer::serialized_size(count)
+                            + LayerStacks * (sizeof(std::uint32_t) + Network::SerializedSize));
+      };
+      if (payloadSize == expected_size(singleRows))
+      {
+        rows = singleRows;
+        singleKingBucket = true;
+      }
+      else if (payloadSize != expected_size(rows))
+        return false;
+    }
+    if (rows == 0 || rows > FeatureTransformer::InputDimensions)
+      return false;
     initialize();
+    featureTransformer->set_layout(rows, singleKingBucket, ++networkGeneration);
+    if (!read_parameters(stream))
+      return false;
+    currentNnueVariant = &variant;
+    netDescription = std::move(description);
     fileName = name;
-    return read_parameters(stream);
+    return true;
   }
 
   // Save eval, to a file stream or a memory stream

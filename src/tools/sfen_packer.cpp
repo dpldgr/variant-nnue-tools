@@ -294,8 +294,8 @@ namespace Stockfish::Tools {
 
         pos.clear();
         std::memset(si, 0, sizeof(StateInfo));
-        si->accumulator.computed[WHITE] = false;
-        si->accumulator.computed[BLACK] = false;
+        si->accumulator.computedForNetwork[WHITE] = 0;
+        si->accumulator.computedForNetwork[BLACK] = 0;
         pos.st = si;
         pos.var = variants.find(Options["UCI_Variant"])->second;
 

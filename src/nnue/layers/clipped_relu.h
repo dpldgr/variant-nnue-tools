@@ -46,6 +46,7 @@ namespace Stockfish::Eval::NNUE::Layers {
     // Size of the forward propagation buffer used from the input layer to this layer
     static constexpr std::size_t BufferSize =
         PreviousLayer::BufferSize + SelfBufferSize;
+    static constexpr std::size_t SerializedSize = PreviousLayer::SerializedSize;
 
     // Hash value embedded in the evaluation file
     static constexpr std::uint32_t get_hash_value() {

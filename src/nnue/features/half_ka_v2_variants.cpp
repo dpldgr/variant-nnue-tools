@@ -37,7 +37,13 @@ namespace Stockfish::Eval::NNUE::Features {
   }
 
   // Index of a feature for a given king position and another piece on some square
-  inline IndexType HalfKAv2Variants::make_index(Color perspective, Square s, Piece pc, Square ksq, const Position& pos) {
+  inline IndexType HalfKAv2Variants::make_index(Color perspective, Square s, Piece pc, Square ksq,
+                                               const Position& pos, bool singleKingBucket) {
+    if (singleKingBucket)
+    {
+      const IndexType plane = 2 * pos.variant()->pieceIndex[type_of(pc)] + (color_of(pc) != perspective);
+      return IndexType(orient(perspective, s, pos)) + plane * pos.files() * pos.ranks();
+    }
     return IndexType(orient(perspective, s, pos) + pos.nnue_piece_square_index(perspective, pc) + pos.nnue_king_square_index(ksq));
   }
 
@@ -50,14 +56,16 @@ namespace Stockfish::Eval::NNUE::Features {
   void HalfKAv2Variants::append_active_indices(
     const Position& pos,
     Color perspective,
-    ValueListInserter<IndexType> active
+    ValueListInserter<IndexType> active,
+    bool singleKingBucket
   ) {
-    Square oriented_ksq = orient(perspective, pos.nnue_king_square(perspective), pos);
+    assert(!singleKingBucket || !pos.nnue_use_pockets());
+    Square oriented_ksq = singleKingBucket ? SQ_A1 : orient(perspective, pos.nnue_king_square(perspective), pos);
     Bitboard bb = pos.pieces(WHITE) | pos.pieces(BLACK);
     while (bb)
     {
       Square s = pop_lsb(bb);
-      active.push_back(make_index(perspective, s, pos.piece_on(s), oriented_ksq, pos));
+      active.push_back(make_index(perspective, s, pos.piece_on(s), oriented_ksq, pos, singleKingBucket));
     }
 
     // Indices for pieces in hand
@@ -80,18 +88,19 @@ namespace Stockfish::Eval::NNUE::Features {
     Color perspective,
     ValueListInserter<IndexType> removed,
     ValueListInserter<IndexType> added,
-    const Position& pos
+    const Position& pos,
+    bool singleKingBucket
   ) {
     const auto& dp = st->dirtyPiece;
-    Square oriented_ksq = orient(perspective, ksq, pos);
+    Square oriented_ksq = singleKingBucket ? SQ_A1 : orient(perspective, ksq, pos);
     for (int i = 0; i < dp.dirty_num; ++i) {
       Piece pc = dp.piece[i];
       if (dp.from[i] != SQ_NONE)
-        removed.push_back(make_index(perspective, dp.from[i], pc, oriented_ksq, pos));
+        removed.push_back(make_index(perspective, dp.from[i], pc, oriented_ksq, pos, singleKingBucket));
       else if (dp.handPiece[i] != NO_PIECE)
         removed.push_back(make_index(perspective, dp.handCount[i] - 1, dp.handPiece[i], oriented_ksq, pos));
       if (dp.to[i] != SQ_NONE)
-        added.push_back(make_index(perspective, dp.to[i], pc, oriented_ksq, pos));
+        added.push_back(make_index(perspective, dp.to[i], pc, oriented_ksq, pos, singleKingBucket));
       else if (dp.handPiece[i] != NO_PIECE)
         added.push_back(make_index(perspective, dp.handCount[i] - 1, dp.handPiece[i], oriented_ksq, pos));
     }

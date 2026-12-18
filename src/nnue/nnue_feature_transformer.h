@@ -197,12 +197,23 @@ namespace Stockfish::Eval::NNUE {
       return FeatureSet::HashValue ^ OutputDimensions;
     }
 
+    static constexpr std::size_t serialized_size(IndexType rows) {
+      return HalfDimensions * sizeof(BiasType)
+           + std::size_t(rows) * (HalfDimensions * sizeof(WeightType) + PSQTBuckets * sizeof(PSQTWeightType));
+    }
+
+    void set_layout(IndexType rows, bool single, std::uint64_t generation) {
+      inputDimensions = rows;
+      singleKingBucket = single;
+      networkGeneration = generation;
+    }
+
     // Read network parameters
     bool read_parameters(std::istream& stream) {
 
       read_little_endian<BiasType      >(stream, biases     , HalfDimensions                  );
-      read_little_endian<WeightType    >(stream, weights    , HalfDimensions * FeatureSet::get_dimensions());
-      read_little_endian<PSQTWeightType>(stream, psqtWeights, PSQTBuckets    * FeatureSet::get_dimensions());
+      read_little_endian<WeightType    >(stream, weights    , HalfDimensions * inputDimensions);
+      read_little_endian<PSQTWeightType>(stream, psqtWeights, PSQTBuckets    * inputDimensions);
 
       return !stream.fail();
     }
@@ -211,8 +222,8 @@ namespace Stockfish::Eval::NNUE {
     bool write_parameters(std::ostream& stream) const {
 
       write_little_endian<BiasType      >(stream, biases     , HalfDimensions                  );
-      write_little_endian<WeightType    >(stream, weights    , HalfDimensions * FeatureSet::get_dimensions());
-      write_little_endian<PSQTWeightType>(stream, psqtWeights, PSQTBuckets    * FeatureSet::get_dimensions());
+      write_little_endian<WeightType    >(stream, weights    , HalfDimensions * inputDimensions);
+      write_little_endian<PSQTWeightType>(stream, psqtWeights, PSQTBuckets    * inputDimensions);
 
       return !stream.fail();
     }
@@ -386,7 +397,7 @@ namespace Stockfish::Eval::NNUE {
       // of the estimated gain in terms of features to be added/subtracted.
       StateInfo *st = pos.state(), *next = nullptr;
       int gain = FeatureSet::refresh_cost(pos);
-      while (st->previous && !st->accumulator.computed[perspective])
+      while (st->previous && st->accumulator.computedForNetwork[perspective] != networkGeneration)
       {
         // This governs when a full feature refresh is needed and how many
         // updates are better than just one full refresh.
@@ -397,7 +408,7 @@ namespace Stockfish::Eval::NNUE {
         st = st->previous;
       }
 
-      if (st->accumulator.computed[perspective])
+      if (st->accumulator.computedForNetwork[perspective] == networkGeneration)
       {
         if (next == nullptr)
           return;
@@ -406,17 +417,17 @@ namespace Stockfish::Eval::NNUE {
         // accumulator. Then, we update the current accumulator (pos.state()).
 
         // Gather all features to be updated.
-        const Square ksq = pos.nnue_king_square(perspective);
+        const Square ksq = singleKingBucket ? SQ_NONE : pos.nnue_king_square(perspective);
         IndexList removed[2], added[2];
         FeatureSet::append_changed_indices(
-          ksq, next, perspective, removed[0], added[0], pos);
+          ksq, next, perspective, removed[0], added[0], pos, singleKingBucket);
         for (StateInfo *st2 = pos.state(); st2 != next; st2 = st2->previous)
           FeatureSet::append_changed_indices(
-            ksq, st2, perspective, removed[1], added[1], pos);
+            ksq, st2, perspective, removed[1], added[1], pos, singleKingBucket);
 
         // Mark the accumulators as computed.
-        next->accumulator.computed[perspective] = true;
-        pos.state()->accumulator.computed[perspective] = true;
+        next->accumulator.computedForNetwork[perspective] = networkGeneration;
+        pos.state()->accumulator.computedForNetwork[perspective] = networkGeneration;
 
         // Now update the accumulators listed in states_to_update[], where the last element is a sentinel.
         StateInfo *states_to_update[3] =
@@ -536,9 +547,9 @@ namespace Stockfish::Eval::NNUE {
       {
         // Refresh the accumulator
         auto& accumulator = pos.state()->accumulator;
-        accumulator.computed[perspective] = true;
+        accumulator.computedForNetwork[perspective] = networkGeneration;
         IndexList active;
-        FeatureSet::append_active_indices(pos, perspective, active);
+        FeatureSet::append_active_indices(pos, perspective, active, singleKingBucket);
 
   #ifdef VECTOR
         for (IndexType j = 0; j < HalfDimensions / TileHeight; ++j)
@@ -608,6 +619,9 @@ namespace Stockfish::Eval::NNUE {
   #endif
     }
 
+    IndexType inputDimensions;
+    bool singleKingBucket;
+    std::uint64_t networkGeneration;
     alignas(CacheLineSize) BiasType biases[HalfDimensions];
     alignas(CacheLineSize) WeightType weights[HalfDimensions * InputDimensions];
     alignas(CacheLineSize) PSQTWeightType psqtWeights[InputDimensions * PSQTBuckets];

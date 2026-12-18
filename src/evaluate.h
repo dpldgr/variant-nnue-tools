@@ -60,7 +60,8 @@ namespace Eval {
     void init();
     void verify();
 
-    bool load_eval(std::string name, std::istream& stream);
+    bool load_eval(const std::string& name, std::istream& stream, const Variant& variant,
+                   bool allowSingleKingBucket = false);
     bool save_eval(std::ostream& stream);
     bool save_eval(const std::optional<std::string>& filename);
 
