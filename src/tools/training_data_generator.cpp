@@ -17,6 +17,7 @@
 #include "apiutil.h"
 
 #include <atomic>
+#include <charconv>
 #include <chrono>
 #include <climits>
 #include <cmath>
@@ -87,6 +88,7 @@ namespace Stockfish::Tools
             std::string output_file_name = "training_data";
 
             SfenOutputType sfen_format = SfenOutputType::Bin;
+            BinzOptions binz_options;
 
             std::string seed;
 
@@ -130,8 +132,11 @@ namespace Stockfish::Tools
             const Params& prm
         ) :
             params(prm),
-            sfen_writer(prm.output_file_name, prm.num_threads, prm.save_every, prm.sfen_format)
+            sfen_writer(prm.output_file_name, prm.num_threads, prm.save_every, prm.sfen_format,
+                        SfenWriter::DefaultBufferSize, prm.binz_options)
         {
+            if (sfen_writer.has_failed())
+                return;
             hash.resize(GENSFEN_HASH_SIZE);
             prngs.reserve(prm.num_threads);
             auto seed = prm.seed;
@@ -154,7 +159,7 @@ namespace Stockfish::Tools
             std::cout << prngs[0] << std::endl;
         }
 
-        void generate(uint64_t limit);
+        bool generate(uint64_t limit);
 
     private:
         Params params;
@@ -229,8 +234,11 @@ namespace Stockfish::Tools
         limits.depth = 0;
     }
 
-    void TrainingDataGenerator::generate(uint64_t limit)
+    bool TrainingDataGenerator::generate(uint64_t limit)
     {
+        if (sfen_writer.has_failed() || !limit)
+            return sfen_writer.finish();
+
         last_stats_report_time = 0;
 
         set_gensfen_search_limits();
@@ -242,7 +250,8 @@ namespace Stockfish::Tools
         });
         Threads.wait_for_workers_finished();
 
-        sfen_writer.flush();
+        if (!sfen_writer.finish())
+            return false;
 
         if (limit % REPORT_STATS_EVERY != 0)
         {
@@ -250,6 +259,7 @@ namespace Stockfish::Tools
         }
 
         std::cout << std::endl;
+        return true;
     }
 
     void TrainingDataGenerator::generate_worker(
@@ -272,7 +282,7 @@ namespace Stockfish::Tools
         bool quit = false;
 
         // repeat until the specified number of times
-        while (!quit)
+        while (!quit && !sfen_writer.has_failed())
         {
             // It is necessary to set a dependent thread for Position.
             // When parallelizing, Threads (since this is a vector<Thread*>,
@@ -764,6 +774,15 @@ namespace Stockfish::Tools
         // Add a random number to the end of the file name.
         bool random_file_name = false;
         std::string sfen_format = "bin";
+        bool binz_options_given = false;
+
+        auto read_integer = [&](auto& value) {
+            std::string argument;
+            is >> argument;
+            const auto end = argument.data() + argument.size();
+            const auto parsed = std::from_chars(argument.data(), end, value);
+            return parsed.ec == std::errc() && parsed.ptr == end;
+        };
 
         string token;
         while (true)
@@ -830,6 +849,24 @@ namespace Stockfish::Tools
                 is >> params.filter_promotions;
             else if (token == "data_format")
                 is >> sfen_format;
+            else if (token == "block-size")
+            {
+                binz_options_given = true;
+                if (!read_integer(params.binz_options.block_size) || !params.binz_options.block_size)
+                {
+                    cout << "ERROR: block-size must be a positive 32-bit record count.\n";
+                    return;
+                }
+            }
+            else if (token == "zstd-level")
+            {
+                binz_options_given = true;
+                if (!read_integer(params.binz_options.zstd_level))
+                {
+                    cout << "ERROR: zstd-level must be an integer.\n";
+                    return;
+                }
+            }
             else if (token == "seed")
                 is >> params.seed;
             else if (token == "set_recommended_uci_options")
@@ -848,11 +885,32 @@ namespace Stockfish::Tools
             }
         }
 
-        if (!sfen_format.empty())
+        if (sfen_format == "binz")
         {
-            if (sfen_format == "bin")
-                params.sfen_format = SfenOutputType::Bin;
-            else
+#ifdef USE_ZSTD
+            if (!valid_binz_level(params.binz_options.zstd_level))
+            {
+                cout << "ERROR: zstd-level is outside the supported Zstd range for BINZ.\n";
+                return;
+            }
+            if (!params.binz_options.zstd_level)
+                params.binz_options.zstd_level = BinzOptions{}.zstd_level;
+            params.sfen_format = SfenOutputType::Binz;
+            if (has_extension(params.output_file_name, "binz"))
+                params.output_file_name.resize(params.output_file_name.size() - 5);
+#else
+            cout << "ERROR: data_format binz requires a build with binz=yes.\n";
+            return;
+#endif
+        }
+        else
+        {
+            if (binz_options_given)
+            {
+                cout << "ERROR: block-size and zstd-level require data_format binz.\n";
+                return;
+            }
+            if (!sfen_format.empty() && sfen_format != "bin")
                 cout << "WARNING: Unknown sfen format `" << sfen_format << "`. Using bin\n";
         }
 
@@ -908,6 +966,10 @@ namespace Stockfish::Tools
             << "  - filter_captures        = " << params.filter_captures << endl
             << "  - filter_checks          = " << params.filter_checks << endl
             << "  - filter_promotions      = " << params.filter_promotions << endl;
+        if (params.sfen_format == SfenOutputType::Binz)
+            std::cout << "  - data_format            = binz\n"
+                      << "  - block-size             = " << params.binz_options.block_size << '\n'
+                      << "  - zstd-level             = " << params.binz_options.zstd_level << endl;
 
         // Show if the training data generator uses NNUE.
         Eval::NNUE::verify();
@@ -915,8 +977,9 @@ namespace Stockfish::Tools
         Threads.main()->ponder = false;
 
         TrainingDataGenerator gensfen(params);
-        gensfen.generate(loop_max);
-
-        std::cout << "INFO: generate_training_data finished." << endl;
+        if (gensfen.generate(loop_max))
+            std::cout << "INFO: generate_training_data finished." << endl;
+        else
+            std::cout << "ERROR: generate_training_data failed to write its output." << endl;
     }
 }

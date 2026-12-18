@@ -27,6 +27,7 @@
 #include "nnue/evaluate_nnue.h"
 #include "evaluate.h"
 #include "movegen.h"
+#include "piece.h"
 #include "position.h"
 #include "search.h"
 #include "thread.h"
@@ -49,6 +50,10 @@ using namespace std;
 namespace Stockfish {
 
 extern vector<string> setup_bench(const Position&, istream&);
+
+namespace PSQT {
+  Value custom_piece_value(Phase phase, const PieceInfo* piece);
+}
 
 namespace {
 
@@ -367,28 +372,73 @@ void search_mcts_cmd(Position& pos, istringstream& is)
     }
   }
 
-  // write_trainer_config() writes the variant.h and variant.py for the trainer
+  void write_trainer_piece_values(ostream& out, const Variant& variant, const PieceMap* jsonPieces = nullptr) {
+    bool first = true;
+    for (PieceSet ps = variant.pieceTypes; ps;)
+    {
+        PieceType pt = pop_lsb(ps);
+        if (pt == variant.nnueKing)
+            continue;
+        if (jsonPieces)
+        {
+            const Value value = is_custom(pt)
+                ? PSQT::custom_piece_value(MG, jsonPieces->find(pt)->second)
+                : PieceValue[MG][pt];
+            out << (first ? "\n" : ",\n") << "    \"" << variant.pieceIndex[pt] + 1
+                << "\": " << value;
+            first = false;
+        }
+        else
+            out << "  " << variant.pieceIndex[pt] + 1 << ": " << PieceValue[MG][pt] << ",\n";
+    }
+    if (jsonPieces && !first)
+        out << '\n' << "  ";
+    out << "}\n";
+  }
+
+  void write_trainer_config_json(ostream& out, const Variant& variant) {
+    PieceMap pieces;
+    pieces.init(&variant);
+    out << "{\n"
+        << "  \"RANKS\": " << variant.maxRank + 1 << ",\n"
+        << "  \"FILES\": " << variant.maxFile + 1 << ",\n"
+        << "  \"KING_SQUARES\": " << variant.nnueKingSquare << ",\n"
+        << "  \"PIECE_TYPES\": " << popcount(variant.pieceTypes) << ",\n"
+        << "  \"PIECE_COUNT\": " << variant.nnueMaxPieces << ",\n"
+        << "  \"USE_POCKETS\": " << (variant.nnueUsePockets ? "true" : "false") << ",\n"
+        << "  \"PIECE_VALUES\": {";
+    write_trainer_piece_values(out, variant, &pieces);
+    pieces.clear_all();
+    out << "}\n";
+  }
+
+  // trainer_config <variant> [format legacy|json] [directory]
   void write_trainer_config(istringstream& is) {
     string variant = Options["UCI_Variant"];
-    string path = "";
-
+    string path, format = "legacy";
     is >> variant;
-    ostream* varianth = &std::cerr;
-    ostream* variantpy = &std::cerr;
-    ofstream out1;
-    ofstream out2;
-    if (std::getline(is >> std::ws, path) && !path.empty())
+    std::getline(is >> std::ws, path);
+    istringstream options(path);
+    string token;
+    if (options >> token && token == "format")
     {
-        path.erase(path.find_last_not_of(" \t\n\r\f\v") + 1);
-        out1.open(path + "/variant.h");
-        out2.open(path + "/variant.py");
-        if (out1.is_open())
-            varianth = &out1;
-        if (out2.is_open())
-            variantpy = &out2;
+        if (!(options >> format) || (format != "legacy" && format != "json"))
+        {
+            std::cerr << "trainer_config format must be legacy or json" << std::endl;
+            return;
+        }
+        path.clear();
+        std::getline(options >> std::ws, path);
     }
+    path.erase(path.find_last_not_of(" \t\n\r\f\v") + 1);
 
-    const Variant* v = variants.find(variant)->second;
+    auto entry = variants.find(variant);
+    if (entry == variants.end())
+    {
+        std::cerr << "Unknown variant for trainer_config: " << variant << std::endl;
+        return;
+    }
+    const Variant* v = entry->second;
     std::cerr << "Writing config for variant " + variant << std::endl;
 
     const int dataSize = (v->maxFile + 1) * (v->maxRank + 1) + v->nnueMaxPieces * 5
@@ -398,6 +448,45 @@ void search_mcts_cmd(Position& pos, istringstream& is)
         std::cerr << std::endl << "Warning: Recommended training data size " << dataSize
                   << " not compatible with current version. "
                   << "Please recompile with largedata=yes" << std::endl << std::endl;
+
+    if (format == "json")
+    {
+        if (path.empty())
+        {
+            write_trainer_config_json(std::cout, *v);
+            std::cout << std::flush;
+            return;
+        }
+
+        const string filename = path + "/variant.json";
+        ofstream output(filename);
+        if (!output)
+        {
+            std::cerr << "Could not open " << filename << " for writing" << std::endl;
+            return;
+        }
+        write_trainer_config_json(output, *v);
+        output.close();
+        if (!output)
+            std::cerr << "Could not finish writing " << filename << std::endl;
+        else
+            std::cerr << "Wrote " << filename << std::endl;
+        return;
+    }
+
+    ostream* varianth = &std::cerr;
+    ostream* variantpy = &std::cerr;
+    ofstream out1;
+    ofstream out2;
+    if (!path.empty())
+    {
+        out1.open(path + "/variant.h");
+        out2.open(path + "/variant.py");
+        if (out1.is_open())
+            varianth = &out1;
+        if (out2.is_open())
+            variantpy = &out2;
+    }
 
     if (out1.is_open())
         std::cerr << "Writing variant.h to " << path << std::endl;
@@ -432,13 +521,7 @@ void search_mcts_cmd(Position& pos, istringstream& is)
     << "POCKETS = 2 * FILES if USE_POCKETS else 0" << std::endl
     << std::endl
     << "PIECE_VALUES = {" << std::endl;
-    for (PieceSet ps = v->pieceTypes; ps;)
-    {
-        PieceType pt = pop_lsb(ps);
-        if (pt != v->nnueKing)
-            *variantpy << "  " << v->pieceIndex[pt] + 1 << ": " << PieceValue[MG][pt] << "," << std::endl;
-    }
-    *variantpy << "}" << std::endl;
+    write_trainer_piece_values(*variantpy, *v);
 
     if (out2.is_open()) {
         out2.close();

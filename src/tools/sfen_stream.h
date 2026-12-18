@@ -15,7 +15,14 @@ namespace Stockfish::Tools {
     enum struct SfenOutputType
     {
         Bin,
+        Binz,
         Epd
+    };
+
+    struct BinzOptions
+    {
+        std::uint32_t block_size = 16384;
+        int zstd_level = 3;
     };
 
     static bool ends_with(const std::string& lhs, const std::string& end)
@@ -89,6 +96,8 @@ namespace Stockfish::Tools {
     struct BasicSfenOutputStream
     {
         virtual void write(const PSVector& sfens) = 0;
+        virtual bool good() const { return true; }
+        virtual bool finish() { return true; }
         virtual ~BasicSfenOutputStream() {}
     };
 
@@ -136,12 +145,26 @@ namespace Stockfish::Tools {
         return nullptr;
     }
 
-    inline std::unique_ptr<BasicSfenOutputStream> create_new_sfen_output(const std::string& filename, SfenOutputType sfen_output_type)
+#ifdef USE_ZSTD
+    bool valid_binz_level(int level);
+    std::unique_ptr<BasicSfenOutputStream> create_binz_sfen_output(const std::string& filename,
+                                                                 BinzOptions options);
+#endif
+
+    inline std::unique_ptr<BasicSfenOutputStream> create_new_sfen_output(const std::string& filename,
+                                                                       SfenOutputType sfen_output_type,
+                                                                       [[maybe_unused]] BinzOptions binz_options = {})
     {
         switch(sfen_output_type)
         {
             case SfenOutputType::Bin:
                 return std::make_unique<BinSfenOutputStream>(filename);
+            case SfenOutputType::Binz:
+#ifdef USE_ZSTD
+                return create_binz_sfen_output(filename, binz_options);
+#else
+                return nullptr;
+#endif
             case SfenOutputType::Epd:
                 return std::make_unique<EpdSfenOutputStream>(filename);
         }

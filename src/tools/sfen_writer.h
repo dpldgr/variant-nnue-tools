@@ -6,6 +6,7 @@
 #include "syzygy/tbprobe.h"
 
 #include <chrono>
+#include <condition_variable>
 #include <cstring>
 #include <fstream>
 #include <limits>
@@ -22,37 +23,44 @@ namespace Stockfish::Tools {
     struct SfenWriter
     {
         // File name to write and number of threads to create
-        SfenWriter(std::string filename_, int thread_num, uint64_t save_count, SfenOutputType sfen_output_type, size_t buffer_size = 5000)
-            : sfen_write_size(buffer_size)
+        static constexpr size_t DefaultBufferSize = 5000;
+
+        SfenWriter(std::string filename_, int thread_num, uint64_t save_count, SfenOutputType sfen_output_type,
+                   size_t buffer_size = DefaultBufferSize, BinzOptions binz_options_ = {})
+            : save_every(save_count), filename(std::move(filename_)), sfen_format(sfen_output_type),
+              binz_options(binz_options_), max_pending_buffers(size_t(thread_num) * 10), sfen_write_size(buffer_size)
         {
-            sfen_buffers_pool.reserve((size_t)thread_num * 10);
+            sfen_buffers_pool.reserve(max_pending_buffers);
             sfen_buffers.resize(thread_num);
             sfen_buffer_mutexes = std::make_unique<std::mutex[]>(thread_num);
             periodic_flush_interval = std::chrono::minutes(1);
             last_periodic_flush = std::chrono::steady_clock::now();
 
-            auto out = sync_region_cout.new_region();
-            out << "INFO (sfen_writer): Creating new data file at " << filename_ << std::endl;
-
-            sfen_format = sfen_output_type;
-            output_file_stream = create_new_sfen_output(filename_, sfen_format);
-            filename = filename_;
-            save_every = save_count;
-
-            finished = false;
-
-            file_worker_thread = std::thread([&] { this->file_write_worker(); });
+            if (open_output(filename))
+                file_worker_thread = std::thread([this] { file_write_worker(); });
+            else
+                failed = true;
         }
 
-        ~SfenWriter()
-        {
-            flush();
+        ~SfenWriter() { finish(); }
 
+        bool has_failed() const { return failed; }
+
+        bool finish()
+        {
+            if (!file_worker_thread.joinable())
+                return !failed;
+
+            if (!failed)
+                flush();
             finished = true;
             file_worker_thread.join();
+            if (!failed && !output_file_stream->finish())
+                failed = true;
             output_file_stream.reset();
 
 #if !defined(NDEBUG)
+            if (!failed)
             {
                 // All buffers should be empty since file_worker_thread
                 // should have written everything before exiting.
@@ -60,10 +68,13 @@ namespace Stockfish::Tools {
                 assert(sfen_buffers_pool.empty());
             }
 #endif
+            return !failed;
         }
 
         void write(size_t thread_id, const PackedSfenValue& psv)
         {
+            if (failed)
+                return;
             // We have a buffer for each thread and add it there.
             // If the buffer overflows, write it to a file.
 
@@ -98,7 +109,10 @@ namespace Stockfish::Tools {
 
                 // Critical section since sfen_buffers_pool is shared among threads.
                 std::unique_lock<std::mutex> lk(mutex);
-                sfen_buffers_pool.emplace_back(std::move(full_buf));
+                if (sfen_format == SfenOutputType::Binz)
+                    space_available.wait(lk, [&] { return failed || sfen_buffers_pool.size() < max_pending_buffers; });
+                if (!failed)
+                    sfen_buffers_pool.emplace_back(std::move(full_buf));
             }
         }
 
@@ -132,7 +146,8 @@ namespace Stockfish::Tools {
         // Dedicated thread to write to file
         void file_write_worker()
         {
-            while (!finished || sfen_buffers_pool.size())
+            bool rotate_pending = false;
+            while (true)
             {
                 // Periodically move the partially filled per-thread buffers
                 // to the pool so that rarely produced data gets written too.
@@ -149,11 +164,12 @@ namespace Stockfish::Tools {
                 {
                     std::unique_lock<std::mutex> lk(mutex);
 
-                    // Atomically swap take the filled buffers and
-                    // create a new buffer pool for threads to fill.
-                    buffers = std::move(sfen_buffers_pool);
-                    sfen_buffers_pool = std::vector<std::unique_ptr<PSVector>>();
+                    if (finished && sfen_buffers_pool.empty())
+                        return;
+                    buffers.swap(sfen_buffers_pool);
                 }
+                if (sfen_format == SfenOutputType::Binz)
+                    space_available.notify_all();
 
                 if (!buffers.size())
                 {
@@ -164,7 +180,12 @@ namespace Stockfish::Tools {
                 {
                     for (auto& buf : buffers)
                     {
+                        if (rotate_pending && !rotate_output())
+                            return write_failed();
+                        rotate_pending = false;
                         output_file_stream->write(*buf);
+                        if (!output_file_stream->good())
+                            return write_failed();
 
                         sfen_write_count += buf->size();
 
@@ -175,17 +196,12 @@ namespace Stockfish::Tools {
                         {
                             sfen_write_count_current_file = 0;
 
-                            // Sequential number attached to the file
-                            int n = (int)(sfen_write_count / save_every);
-
-                            // Rename the file and open it again.
-                            // Add ios::app in consideration of overwriting.
-                            // (Depending on the operation, it may not be necessary.)
-                            std::string new_filename = filename + "_" + std::to_string(n);
-                            output_file_stream = create_new_sfen_output(new_filename, sfen_format);
-
-                            auto out = sync_region_cout.new_region();
-                            out << "INFO (sfen_writer): Creating new data file at " << new_filename << std::endl;
+                            // A BINZ part gets an index and footer even when its last block is short.
+                            // Open the next part only if another buffer arrives.
+                            if (sfen_format == SfenOutputType::Binz)
+                                rotate_pending = true;
+                            else if (!rotate_output())
+                                return write_failed();
                         }
                     }
                 }
@@ -193,6 +209,33 @@ namespace Stockfish::Tools {
         }
 
     private:
+
+        bool open_output(const std::string& name)
+        {
+            output_file_stream = create_new_sfen_output(name, sfen_format, binz_options);
+            if (!output_file_stream || !output_file_stream->good())
+                return false;
+
+            auto out = sync_region_cout.new_region();
+            out << "INFO (sfen_writer): Creating new data file at " << name
+                << (sfen_format == SfenOutputType::Binz ? ".binz" : "") << std::endl;
+            return true;
+        }
+
+        bool rotate_output()
+        {
+            return output_file_stream->finish()
+                && open_output(filename + "_" + std::to_string(sfen_write_count / save_every));
+        }
+
+        void write_failed()
+        {
+            {
+                std::lock_guard<std::mutex> lk(mutex);
+                failed = true;
+            }
+            space_available.notify_all();
+        }
 
         std::unique_ptr<BasicSfenOutputStream> output_file_stream;
 
@@ -206,9 +249,11 @@ namespace Stockfish::Tools {
         std::thread file_worker_thread;
 
         // Flag that all threads have finished
-        std::atomic<bool> finished;
+        std::atomic<bool> finished{false}, failed{false};
 
         SfenOutputType sfen_format;
+        BinzOptions binz_options;
+        size_t max_pending_buffers;
 
         // buffer before writing to file
         // sfen_buffers is the buffer for each thread
@@ -226,6 +271,7 @@ namespace Stockfish::Tools {
         // Mutex required to access sfen_buffers_pool.
         // Never acquire a mutex in sfen_buffer_mutexes while holding this one.
         std::mutex mutex;
+        std::condition_variable space_available;
 
         // Number of sfens written in total, and the
         // number of sfens written in the current file.

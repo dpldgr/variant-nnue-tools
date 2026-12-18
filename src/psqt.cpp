@@ -163,10 +163,15 @@ int slider_fraction(std::map<Direction, int> slider) {
 }
 
 
-// Estimate piece value
-Value piece_value(Phase phase, PieceType pt)
+} // namespace
+
+
+namespace PSQT
 {
-    const PieceInfo* pi = pieceMap.find(pt)->second;
+
+// Estimate a custom piece's value from its moves.
+Value custom_piece_value(Phase phase, const PieceInfo* pi)
+{
     int v0 =  (phase == MG ?  60 :  60) * pi->steps[0][MODALITY_CAPTURE].size()
             + (phase == MG ?  30 :  40) * pi->steps[0][MODALITY_QUIET].size()
             + (phase == MG ? 185 : 185) * slider_fraction(pi->slider[0][MODALITY_CAPTURE]) / 100
@@ -179,12 +184,6 @@ Value piece_value(Phase phase, PieceType pt)
             + (phase == MG ?  30 :  50) * std::count_if(pi->slider[0][MODALITY_QUIET].begin(), pi->slider[0][MODALITY_QUIET].end(), [](const std::pair<const Direction, int>& d) { return std::abs(d.first) == NORTH || std::abs(d.first) == 1; });
     return Value(v0 * exp(double(v0) / 10000));
 }
-
-} // namespace
-
-
-namespace PSQT
-{
 
 Score psq[PIECE_NB][SQUARE_NB + 1];
 
@@ -199,8 +198,9 @@ void init(const Variant* v) {
       PieceType pt = pop_lsb(ps);
       if (is_custom(pt))
       {
-          PieceValue[MG][make_piece(WHITE, pt)] = PieceValue[MG][make_piece(BLACK, pt)] = piece_value(MG, pt);
-          PieceValue[EG][make_piece(WHITE, pt)] = PieceValue[EG][make_piece(BLACK, pt)] = piece_value(EG, pt);
+          const PieceInfo* pi = pieceMap.find(pt)->second;
+          PieceValue[MG][make_piece(WHITE, pt)] = PieceValue[MG][make_piece(BLACK, pt)] = custom_piece_value(MG, pi);
+          PieceValue[EG][make_piece(WHITE, pt)] = PieceValue[EG][make_piece(BLACK, pt)] = custom_piece_value(EG, pi);
       }
 
       if (PieceValue[MG][pt] > PieceValue[MG][strongestPiece])

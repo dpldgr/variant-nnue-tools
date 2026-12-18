@@ -64,6 +64,10 @@ SRCS = benchmark.cpp bitbase.cpp bitboard.cpp endgame.cpp evaluate.cpp main.cpp 
 	tools/transform.cpp \
 	tools/stats.cpp
 
+ifeq ($(binz),yes)
+	SRCS += tools/binz_sfen_stream.cpp
+endif
+
 OBJS = $(notdir $(SRCS:.cpp=.o))
 
 VPATH = syzygy:nnue:nnue/features:eval:extra:tools
@@ -343,6 +347,14 @@ ADDITIONAL_INCLUDE_DIRECTORIES = -I.
 CXXFLAGS += -Wall -Wcast-qual -fno-exceptions -std=c++17 $(ADDITIONAL_INCLUDE_DIRECTORIES) $(EXTRACXXFLAGS)
 DEPENDFLAGS += -std=c++17 $(ADDITIONAL_INCLUDE_DIRECTORIES)
 LDFLAGS += $(EXTRALDFLAGS)
+
+ifeq ($(binz),yes)
+	ZSTD_CFLAGS ?= $(shell pkg-config --cflags libzstd)
+	ZSTD_LIBS ?= $(shell pkg-config --libs libzstd)
+	CXXFLAGS += -DUSE_ZSTD $(ZSTD_CFLAGS)
+	DEPENDFLAGS += -DUSE_ZSTD $(ZSTD_CFLAGS)
+	LDFLAGS += $(ZSTD_LIBS)
+endif
 
 # Ignore warning due to missing profile information from unused NNUE features
 CXXFLAGS += -Wno-profile-instr-out-of-date

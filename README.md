@@ -4,6 +4,46 @@ This is a variant NNUE training data generator based on [Fairy-Stockfish](https:
 
 You can download binaries from the [releases](https://github.com/ianfab/variant-nnue-tools/releases) or the [development versions](https://github.com/ianfab/variant-nnue-tools/actions/workflows/release.yml).
 
+## Generate compressed training data
+
+Build with the Zstandard development library and `binz=yes`:
+
+```sh
+make -C src -j build ARCH=x86-64 binz=yes
+```
+
+Use a clean build when switching the option. `ZSTD_CFLAGS` and `ZSTD_LIBS`
+override the `pkg-config libzstd` flags, for example when linking a target's
+static Zstd library in a cross-build.
+
+Select `data_format binz` in `generate_training_data` to write compressed
+PackedSfen records directly in the trainer's existing BINZ v1 format:
+
+```text
+generate_training_data depth 2 count 1000000 data_format binz output_file_name training.binz
+```
+
+`block-size N` sets the number of positions per compression block and defaults
+to `16384`. `zstd-level N` sets the compression level and defaults to `3`.
+Signed levels are supported, and `0` selects the default. Each output part,
+including parts created by `save_every`, is published with its own index and
+footer. Choose a new output path for BINZ runs.
+
+## Export trainer configuration
+
+`trainer_config <variant> [format legacy|json] [directory]` exports the
+configuration for a built-in or loaded variant. The default `legacy` format
+writes `variant.h` and `variant.py`. Select `format json` to write
+`variant.json` for the generic trainer's `--variant-config` argument.
+
+```text
+trainer_config chess format json ./config-export
+```
+
+Create the output directory first. Without a directory, the command prints the
+configuration. For a custom variant, load its INI before issuing
+`trainer_config`.
+
 # Fairy-Stockfish
 
 ## Overview
