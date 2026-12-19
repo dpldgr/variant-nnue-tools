@@ -146,7 +146,6 @@ namespace Stockfish::Tools {
         // Dedicated thread to write to file
         void file_write_worker()
         {
-            bool rotate_pending = false;
             while (true)
             {
                 // Periodically move the partially filled per-thread buffers
@@ -180,9 +179,31 @@ namespace Stockfish::Tools {
                 {
                     for (auto& buf : buffers)
                     {
-                        if (rotate_pending && !rotate_output())
-                            return write_failed();
-                        rotate_pending = false;
+                        if (sfen_format == SfenOutputType::Binz)
+                        {
+                            auto first = buf->begin();
+                            while (first != buf->end())
+                            {
+                                if (sfen_write_count_current_file == save_every)
+                                {
+                                    sfen_write_count_current_file = 0;
+                                    if (!rotate_output())
+                                        return write_failed();
+                                }
+                                const auto count = std::min<uint64_t>(buf->end() - first,
+                                                                      save_every - sfen_write_count_current_file);
+                                if (first == buf->begin() && count == buf->size())
+                                    output_file_stream->write(*buf);
+                                else
+                                    output_file_stream->write(PSVector(first, first + count));
+                                if (!output_file_stream->good())
+                                    return write_failed();
+                                first += count;
+                                sfen_write_count += count;
+                                sfen_write_count_current_file += count;
+                            }
+                            continue;
+                        }
                         output_file_stream->write(*buf);
                         if (!output_file_stream->good())
                             return write_failed();
@@ -196,11 +217,7 @@ namespace Stockfish::Tools {
                         {
                             sfen_write_count_current_file = 0;
 
-                            // A BINZ part gets an index and footer even when its last block is short.
-                            // Open the next part only if another buffer arrives.
-                            if (sfen_format == SfenOutputType::Binz)
-                                rotate_pending = true;
-                            else if (!rotate_output())
+                            if (!rotate_output())
                                 return write_failed();
                         }
                     }
@@ -212,7 +229,10 @@ namespace Stockfish::Tools {
 
         bool open_output(const std::string& name)
         {
-            output_file_stream = create_new_sfen_output(name, sfen_format, binz_options);
+            auto options = binz_options;
+            if (sfen_format == SfenOutputType::Binz)
+                options.records = std::min(save_every, options.records - sfen_write_count);
+            output_file_stream = create_new_sfen_output(name, sfen_format, options);
             if (!output_file_stream || !output_file_stream->good())
                 return false;
 

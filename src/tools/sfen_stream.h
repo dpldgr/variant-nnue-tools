@@ -10,6 +10,11 @@
 #include <string>
 #include <memory>
 
+namespace Stockfish {
+    struct Variant;
+    class Thread;
+}
+
 namespace Stockfish::Tools {
 
     enum struct SfenOutputType
@@ -23,6 +28,7 @@ namespace Stockfish::Tools {
     {
         std::uint32_t block_size = 16384;
         int zstd_level = 3;
+        std::uint64_t records = 0;
     };
 
     static bool ends_with(const std::string& lhs, const std::string& end)
@@ -145,7 +151,27 @@ namespace Stockfish::Tools {
         return nullptr;
     }
 
+    struct ReplayPly
+    {
+        std::uint32_t move;
+        std::int16_t score;
+        bool excluded;
+    };
+
+    struct BinzReplayOutput
+    {
+        virtual bool good() const = 0;
+        virtual bool write_game(const std::vector<ReplayPly>& moves, size_t retained,
+                                std::int8_t white_result, Thread& thread) = 0;
+        virtual bool finish() = 0;
+        virtual ~BinzReplayOutput() = default;
+    };
+
 #ifdef USE_ZSTD
+    std::unique_ptr<BinzReplayOutput> create_binz_replay_output(const std::string& filename,
+                                                               BinzOptions options,
+                                                               const Variant& variant,
+                                                               std::uint64_t save_every);
     bool valid_binz_level(int level);
     std::unique_ptr<BasicSfenOutputStream> create_binz_sfen_output(const std::string& filename,
                                                                  BinzOptions options);

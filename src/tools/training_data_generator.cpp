@@ -89,6 +89,7 @@ namespace Stockfish::Tools
 
             SfenOutputType sfen_format = SfenOutputType::Bin;
             BinzOptions binz_options;
+            bool binz_replay = false;
 
             std::string seed;
 
@@ -128,14 +129,21 @@ namespace Stockfish::Tools
         static constexpr uint64_t REPORT_STATS_EVERY = 200000;
         static_assert(REPORT_STATS_EVERY % REPORT_DOT_EVERY == 0);
 
-        TrainingDataGenerator(
-            const Params& prm
-        ) :
-            params(prm),
-            sfen_writer(prm.output_file_name, prm.num_threads, prm.save_every, prm.sfen_format,
-                        SfenWriter::DefaultBufferSize, prm.binz_options)
+        explicit TrainingDataGenerator(const Params& prm) : params(prm)
         {
-            if (sfen_writer.has_failed())
+            if (prm.binz_replay)
+            {
+#ifdef USE_ZSTD
+                replay_writer = create_binz_replay_output(prm.output_file_name, prm.binz_options,
+                                    *variants.find(Options["UCI_Variant"])->second, prm.save_every);
+#endif
+            }
+            else
+                sfen_writer = std::make_unique<SfenWriter>(prm.output_file_name, prm.num_threads,
+                                  prm.save_every, prm.sfen_format, SfenWriter::DefaultBufferSize,
+                                  prm.binz_options);
+
+            if (output_failed())
                 return;
             hash.resize(GENSFEN_HASH_SIZE);
             prngs.reserve(prm.num_threads);
@@ -170,7 +178,19 @@ namespace Stockfish::Tools
         TimePoint last_stats_report_time;
 
         // sfen exporter
-        SfenWriter sfen_writer;
+        std::unique_ptr<SfenWriter> sfen_writer;
+        std::unique_ptr<BinzReplayOutput> replay_writer;
+        std::mutex replay_mutex;
+
+        bool output_failed() const
+        {
+            return params.binz_replay ? !replay_writer || !replay_writer->good() : sfen_writer->has_failed();
+        }
+
+        bool finish_output()
+        {
+            return params.binz_replay ? replay_writer && replay_writer->finish() : sfen_writer->finish();
+        }
 
         SynchronizedRegionLogger::Region out;
 
@@ -210,6 +230,16 @@ namespace Stockfish::Tools
             uint64_t limit,
             Color result_color);
 
+        bool commit_replay(Thread& th, const vector<ReplayPly>& moves, size_t retained, int8_t result,
+                           Color result_color, std::atomic<uint64_t>& counter,
+                           std::atomic<uint64_t>& draw_counter, uint64_t limit);
+
+        bool skip_draw(int8_t result, uint64_t count, uint64_t draws) const
+        {
+            return result == 0
+                && float(draws + 1) / (count + 1) > params.write_out_draw_game_in_training_data_generation;
+        }
+
         void report(uint64_t done, uint64_t draws, uint64_t new_done);
 
         void maybe_report(uint64_t done, uint64_t draws);
@@ -236,8 +266,8 @@ namespace Stockfish::Tools
 
     bool TrainingDataGenerator::generate(uint64_t limit)
     {
-        if (sfen_writer.has_failed() || !limit)
-            return sfen_writer.finish();
+        if (output_failed() || !limit)
+            return finish_output();
 
         last_stats_report_time = 0;
 
@@ -250,7 +280,7 @@ namespace Stockfish::Tools
         });
         Threads.wait_for_workers_finished();
 
-        if (!sfen_writer.finish())
+        if (!finish_output())
             return false;
 
         if (limit % REPORT_STATS_EVERY != 0)
@@ -282,7 +312,7 @@ namespace Stockfish::Tools
         bool quit = false;
 
         // repeat until the specified number of times
-        while (!quit && !sfen_writer.has_failed())
+        while (!quit && !output_failed())
         {
             // It is necessary to set a dependent thread for Position.
             // When parallelizing, Threads (since this is a vector<Thread*>,
@@ -302,7 +332,12 @@ namespace Stockfish::Tools
             bool should_resign = prng.rand(10) > 1;
             // Vector for holding the sfens in the current simulated game.
             PSVector packed_sfens;
-            packed_sfens.reserve(params.write_maxply + MAX_PLY);
+            vector<ReplayPly> replay_moves;
+            size_t retained = 0;
+            if (params.binz_replay)
+                replay_moves.reserve(params.write_maxply);
+            else
+                packed_sfens.reserve(params.write_maxply + MAX_PLY);
 
             // Precomputed flags. Used internally by choose_random_move.
             vector<uint8_t> random_move_flag = generate_random_move_flags(prng);
@@ -317,7 +352,11 @@ namespace Stockfish::Tools
             vector<int> move_hist_scores;
 
             auto flush_psv = [&](int8_t result) {
-                quit = commit_psv(th, packed_sfens, result, counter, draw_counter, limit, pos.side_to_move());
+                if (params.binz_replay)
+                    quit = commit_replay(th, replay_moves, retained, result, pos.side_to_move(),
+                                         counter, draw_counter, limit);
+                else
+                    quit = commit_psv(th, packed_sfens, result, counter, draw_counter, limit, pos.side_to_move());
             };
 
             for (int ply = 0; ; ++ply)
@@ -371,28 +410,29 @@ namespace Stockfish::Tools
 
                 // Filter for static positions using abs(qsearch_value - eval_value)
                 // sync_cout << pos.fen() << " | " << search_value << " | " << qsearch_value << " | " << eval_value << sync_endl;
-                if (ply >= params.write_minply && !was_seen_before(pos)
+                const bool keep = ply >= params.write_minply && !was_seen_before(pos)
                     && !pos.checkers() && pos.nnue_applicable()
                     && std::abs(qsearch_value - eval_value) <= params.eval_diff_limit
                     && !(params.filter_captures && pos.capture(search_pv[0]))
                     && !(params.filter_checks && pos.gives_check(search_pv[0]))
-                    && !(params.filter_promotions && (type_of(search_pv[0]) == PROMOTION || type_of(search_pv[0]) == PIECE_PROMOTION)))
+                    && !(params.filter_promotions
+                         && (type_of(search_pv[0]) == PROMOTION || type_of(search_pv[0]) == PIECE_PROMOTION));
+                if (keep)
                 {
-                    auto& psv = packed_sfens.emplace_back();
-
-                    // Here we only write the position data.
-                    // Result is added after the whole game is done.
-                    pos.sfen_pack(psv.sfen);
-
-                    // For check counting variants the training target should subtract the check bonus
+                    // For check counting variants the training target should subtract the check bonus.
                     if (pos.check_counting())
                     {
                         search_value -=  6 * 1200 / (5 * pos.checks_remaining( pos.side_to_move()))
                                        - 6 * 1200 / (5 * pos.checks_remaining(~pos.side_to_move()));
                     }
-                    psv.score = search_value;
-                    psv.move = search_pv[0];
-                    psv.gamePly = ply;
+                    if (!params.binz_replay)
+                    {
+                        auto& psv = packed_sfens.emplace_back();
+                        pos.sfen_pack(psv.sfen);
+                        psv.score = search_value;
+                        psv.move = search_pv[0];
+                        psv.gamePly = ply;
+                    }
                 }
 
                 // Update the next move according to best search result or random move.
@@ -405,6 +445,12 @@ namespace Stockfish::Tools
                 if (!is_ok(next_move))
                 {
                     break;
+                }
+
+                if (params.binz_replay)
+                {
+                    replay_moves.push_back({std::uint32_t(next_move), std::int16_t(keep ? search_value : 0), !keep});
+                    retained += keep;
                 }
 
                 // Do move.
@@ -687,7 +733,7 @@ namespace Stockfish::Tools
         uint64_t limit,
         Color result_color)
     {
-        if (float(draw_counter + 1) / (counter + 1) > params.write_out_draw_game_in_training_data_generation && result == 0)
+        if (skip_draw(result, counter, draw_counter))
             return false;
 
         auto side_to_move_from_sfen = [](auto& sfen){
@@ -716,10 +762,33 @@ namespace Stockfish::Tools
             maybe_report(iter + 1, draw_counter);
 
             // Write out one sfen.
-            sfen_writer.write(th.id(), sfen);
+            sfen_writer->write(th.id(), sfen);
         }
 
         return false;
+    }
+
+    bool TrainingDataGenerator::commit_replay(
+        Thread& th, const vector<ReplayPly>& moves, size_t retained, int8_t result,
+        Color result_color, std::atomic<uint64_t>& counter, std::atomic<uint64_t>& draw_counter, uint64_t limit)
+    {
+        // Append complete games in one order so a block never interleaves two workers' moves.
+        const std::lock_guard<std::mutex> lock(replay_mutex);
+        if (output_failed() || counter >= limit)
+            return true;
+        if (!retained || skip_draw(result, counter, draw_counter))
+            return false;
+
+        const auto count = std::min<uint64_t>(retained, limit - counter);
+        const auto white_result = std::int8_t(result_color == WHITE ? result : -result);
+        if (!replay_writer->write_game(moves, count, white_result, th))
+            return true;
+        for (uint64_t i = 0; i < count; ++i)
+        {
+            draw_counter += result == 0;
+            maybe_report(++counter, draw_counter);
+        }
+        return counter >= limit;
     }
 
     void TrainingDataGenerator::report(uint64_t done, uint64_t draws, uint64_t new_done)
@@ -775,6 +844,7 @@ namespace Stockfish::Tools
         bool random_file_name = false;
         std::string sfen_format = "bin";
         bool binz_options_given = false;
+        std::string binz_record_type = "packedsfen";
 
         auto read_integer = [&](auto& value) {
             std::string argument;
@@ -849,6 +919,16 @@ namespace Stockfish::Tools
                 is >> params.filter_promotions;
             else if (token == "data_format")
                 is >> sfen_format;
+            else if (token == "binz-record-type")
+            {
+                binz_options_given = true;
+                is >> binz_record_type;
+                if (binz_record_type != "packedsfen" && binz_record_type != "replay")
+                {
+                    cout << "ERROR: binz-record-type must be packedsfen or replay.\n";
+                    return;
+                }
+            }
             else if (token == "block-size")
             {
                 binz_options_given = true;
@@ -896,6 +976,16 @@ namespace Stockfish::Tools
             if (!params.binz_options.zstd_level)
                 params.binz_options.zstd_level = BinzOptions{}.zstd_level;
             params.sfen_format = SfenOutputType::Binz;
+            params.binz_options.records = loop_max;
+            params.binz_replay = binz_record_type == "replay";
+            if (params.binz_replay && (!params.book.empty()
+                || variants.find(Options["UCI_Variant"])->second->twoBoards
+                || sizeof(Move) != sizeof(std::uint32_t)))
+            {
+                cout << "ERROR: BINZ replay requires a single-board variant, 32-bit internal moves, "
+                        "and games from startpos.\n";
+                return;
+            }
             if (has_extension(params.output_file_name, "binz"))
                 params.output_file_name.resize(params.output_file_name.size() - 5);
 #else
@@ -907,7 +997,7 @@ namespace Stockfish::Tools
         {
             if (binz_options_given)
             {
-                cout << "ERROR: block-size and zstd-level require data_format binz.\n";
+                cout << "ERROR: BINZ options require data_format binz.\n";
                 return;
             }
             if (!sfen_format.empty() && sfen_format != "bin")
@@ -968,6 +1058,7 @@ namespace Stockfish::Tools
             << "  - filter_promotions      = " << params.filter_promotions << endl;
         if (params.sfen_format == SfenOutputType::Binz)
             std::cout << "  - data_format            = binz\n"
+                      << "  - binz-record-type       = " << binz_record_type << '\n'
                       << "  - block-size             = " << params.binz_options.block_size << '\n'
                       << "  - zstd-level             = " << params.binz_options.zstd_level << endl;
 
