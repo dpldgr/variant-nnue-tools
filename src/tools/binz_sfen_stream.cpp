@@ -31,8 +31,8 @@ namespace {
 namespace fs = std::filesystem;
 constexpr size_t RecordBytes = sizeof(PackedSfenValue);
 static_assert(RecordBytes <= 255);
-constexpr std::array<std::uint8_t, 4> HeaderMagic{0x79, 0x11, 0xAE, 0xD8};
-constexpr std::array<std::uint8_t, 4> TrailerMagic{0xCA, 0x19, 0xA5, 0x47};
+constexpr std::array<std::uint8_t, 4> HeaderMagic{0xFD, 0x08, 0x79, 0x93};
+constexpr std::array<std::uint8_t, 4> TrailerMagic{0xEB, 0x69, 0xB8, 0x7E};
 constexpr size_t HeaderBytes = 20;
 constexpr std::uint16_t PackedSfenType = 0x0001;
 constexpr std::uint16_t ReplayType = 0x0002;
