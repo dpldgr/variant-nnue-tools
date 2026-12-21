@@ -1,4 +1,5 @@
 #include "sfen_stream.h"
+#include "binz_replay_move.h"
 
 #include "misc.h"
 #include "position.h"
@@ -333,7 +334,7 @@ class ReplayOutput : public BinzReplayOutput
 {
 public:
     ReplayOutput(const std::string& name, BinzOptions settings, const Variant& rules, std::uint64_t part_size)
-        : filename(name), options(settings), variant(rules), save_every(part_size)
+        : filename(name), options(settings), variant(rules), save_every(part_size), move_codec(rules)
     {
         open_part();
     }
@@ -365,7 +366,7 @@ public:
                         return false;
                 }
             }
-            if (moves.empty() && i != 0)
+            if (!move_count && i != 0)
             {
                 if (states.empty())
                 {
@@ -378,16 +379,21 @@ public:
                 thread.nodes.store(nodes, std::memory_order_relaxed);
                 checkpoint = replay.fen();
             }
-            if (moves.empty() || i == 0)
+            if (!move_count || i == 0)
                 outcomes.push_back(white_result);
 
-            const auto bit = moves.size() % 8;
+            const auto bit = move_count % 8;
             if (!bit)
             {
                 excluded.push_back(0);
                 starts.push_back(0);
             }
-            moves.push_back(ply.move);
+            if (!move_codec.encode(Move(ply.move), ply.kind, ply.wall, move_stream))
+            {
+                sync_cout << "ERROR (binz): Cannot encode portable replay move" << std::endl;
+                return mark_failed();
+            }
+            ++move_count;
             if (i == 0)
                 starts.back() |= 1u << bit;
             if (keep)
@@ -408,7 +414,7 @@ public:
 
     bool finish() override
     {
-        return good() && (moves.empty() || write_block()) && file->finish();
+        return good() && (!move_count || write_block()) && file->finish();
     }
 
 private:
@@ -417,22 +423,22 @@ private:
         auto part = options;
         part.records = std::min(save_every, options.records - written);
         const auto path = written ? filename + "_" + std::to_string(written / save_every) : filename;
-        file = std::make_unique<BinzFile>(path, part, ReplayType, 0);
+        file = std::make_unique<BinzFile>(path, part, ReplayType, move_codec.widths());
         if (!file->good())
             mark_failed();
     }
 
     bool write_block()
     {
-        if (moves.size() > std::numeric_limits<std::uint32_t>::max())
+        if (move_count > std::numeric_limits<std::uint32_t>::max())
         {
             sync_cout << "ERROR (binz): Replay block has too many moves" << sync_endl;
             return mark_failed();
         }
-        bytes.resize(4 + 4 * moves.size());
-        put_le(bytes.data(), moves.size(), 4);
-        for (size_t i = 0; i < moves.size(); ++i)
-            put_le(bytes.data() + 4 + 4 * i, moves[i], 4);
+        bytes.resize(4);
+        put_le(bytes.data(), move_count, 4);
+        const auto& encoded = move_stream.bytes();
+        bytes.insert(bytes.end(), encoded.begin(), encoded.end());
         bytes.insert(bytes.end(), excluded.begin(), excluded.end());
         bytes.insert(bytes.end(), starts.begin(), starts.end());
         const auto first_score = bytes.size();
@@ -445,7 +451,8 @@ private:
         if (!file->write_block(bytes.data(), bytes.size(), scores.size()))
             return mark_failed();
         written += scores.size();
-        moves.clear();
+        move_count = 0;
+        move_stream.clear();
         scores.clear();
         excluded.clear();
         starts.clear();
@@ -467,7 +474,9 @@ private:
     std::unique_ptr<BinzFile> file;
     std::atomic<bool> failed{false};
     std::uint64_t written = 0;
-    std::vector<std::uint32_t> moves;
+    const ReplayMoveCodec move_codec;
+    binz_wire::Writer move_stream;
+    size_t move_count = 0;
     std::vector<std::int16_t> scores;
     std::vector<std::uint8_t> excluded, starts, bytes;
     std::vector<std::int8_t> outcomes;
