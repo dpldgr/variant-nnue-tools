@@ -49,9 +49,9 @@ public:
             piece_ids[entry.second] = native_pieces.size();
             native_pieces.push_back(entry.second);
         }
-        const auto square_bits = std::max(2u, binz_wire::bit_width(files * ranks - 1));
-        descriptor = ((square_bits - 1) << 4)
-                   | (binz_wire::bit_width(unsigned(native_pieces.size() - 1)) - 1);
+        const auto square_bits = std::max(8u, binz_wire::bit_width(files * ranks - 1));
+        const auto piece_bits = std::max(8u, binz_wire::bit_width(unsigned(native_pieces.size() - 1)));
+        descriptor = ((square_bits - 1) << 4) | (piece_bits - 1);
     }
 
     unsigned widths() const { return descriptor; }
