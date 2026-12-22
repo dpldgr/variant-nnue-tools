@@ -1,6 +1,9 @@
 ﻿#include "training_data_generator.h"
 
 #include "sfen_writer.h"
+#ifdef USE_ZSTD
+#include "binz_replay_move.h"
+#endif
 #include "packed_sfen.h"
 #include "opening_book.h"
 
@@ -449,7 +452,11 @@ namespace Stockfish::Tools
 
                 if (params.binz_replay)
                 {
-                    replay_moves.push_back({std::uint32_t(next_move), std::int16_t(keep ? search_value : 0), !keep});
+#ifdef USE_ZSTD
+                    replay_moves.push_back({std::uint32_t(next_move), std::int16_t(keep ? search_value : 0), !keep,
+                                            ReplayMoveCodec::classify(pos, next_move),
+                                            pos.walling() && !pos.wall_or_move()});
+#endif
                     retained += keep;
                 }
 

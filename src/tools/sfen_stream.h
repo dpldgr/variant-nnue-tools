@@ -156,6 +156,8 @@ namespace Stockfish::Tools {
         std::uint32_t move;
         std::int16_t score;
         bool excluded;
+        unsigned kind;
+        bool wall;
     };
 
     struct BinzReplayOutput

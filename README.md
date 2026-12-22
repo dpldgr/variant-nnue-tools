@@ -16,7 +16,7 @@ Use a clean build when switching the option. `ZSTD_CFLAGS` and `ZSTD_LIBS`
 override the `pkg-config libzstd` flags, for example when linking a target's
 static Zstd library in a cross-build.
 
-Select `data_format binz` in `generate_training_data` to write BINZ v0.9.1:
+Select `data_format binz` in `generate_training_data` to write BINZ v0.9.2:
 
 ```text
 generate_training_data depth 2 count 73 data_format binz block-size 16 output_file_name packed.binz
@@ -24,9 +24,10 @@ generate_training_data depth 2 count 73 data_format binz binz-record-type replay
 ```
 
 The default `binz-record-type packedsfen` stores the existing fixed-width
-PackedSfen records (type `0x0001`). Type `0x0002` (`replay`) stores played
-32-bit FSF moves, the original scores and outcomes, and FEN checkpoints
-at midgame splits. Replay uses the matching FSF build and variant rules.
+PackedSfen records (type `0x0001`). Type `0x0002` (`replay`) stores portable
+moves with variant-local square and piece IDs, original scores and outcomes,
+and FEN checkpoints at midgame splits. Replay requires
+the same variant rules and an FSF build that can accommodate the variant.
 Replay export supports single-board games generated from the variant's
 start position.
 
@@ -35,20 +36,23 @@ The final block can be shorter. `zstd-level N` defaults to 3, supports signed
 levels, and treats 0 as the default. Choose a new output path for each BINZ
 run. Each output part from `save_every` is a complete frame.
 
-### BINZ v0.9.1
+### BINZ v0.9.2
 
 All multibyte integers are little-endian. Each 20-byte header contains
-the four magic bytes `79 11 AE D8`, a two-byte record type, an eight-byte
+the four magic bytes `FD 08 79 93`, a two-byte record type, an eight-byte
 retained-position count, a four-byte nominal block size, a one-byte
-record width (zero for replay), and a signed one-byte Zstd level. The
+record width or replay ID width descriptor, and a signed one-byte Zstd
+level. For replay, the high and low nibbles of the descriptor store the
+square and piece ID widths minus one, respectively. The
 64-bit index entries give block starts relative to the header. The last
 entry gives the trailer offset. A four-byte CRC-32C covers the header and
 index. Each indexed block is a complete Zstd frame with a content size and
-checksum. The last four bytes of the BINZ frame are `CA 19 A5 47`.
+checksum. The last four bytes of the BINZ frame are `EB 69 B8 7E`.
 Concatenation preserves the frame-relative offsets.
 
-A replay payload starts with a four-byte move count M, then M four-byte
-moves. Two bitmaps of ceil(M/8) bytes follow, in exclusion and game-start
+A replay payload starts with a four-byte move count M, then M portable
+moves. Each move starts with a tag. Fields are stored least significant bit first. The move stream pads its final byte with zeros.
+Two bitmaps of ceil(M/8) bytes follow, in exclusion and game-start
 order. Bit zero of the first byte describes the first move. A game-start
 bit restores the variant's start position. An exclusion bit suppresses the
 training position immediately before its move. The remaining fields are a
