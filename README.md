@@ -43,9 +43,10 @@ the four magic bytes `FD 08 79 93`, a two-byte record type, an eight-byte
 retained-position count, a four-byte nominal block size, a one-byte
 record width or replay ID width descriptor, and a signed one-byte Zstd
 level. For replay, the high and low nibbles of the descriptor store the
-square and piece ID widths minus one, respectively. The
-64-bit index entries give block starts relative to the header. The last
-entry gives the trailer offset. A four-byte CRC-32C covers the header and
+square and piece ID widths minus one, respectively. Datagen uses eight
+bits for each ID by default and increases a width when the variant needs
+more values. The 64-bit index entries give block starts relative to the
+header. The last entry gives the trailer offset. A four-byte CRC-32C covers the header and
 index. Each indexed block is a complete Zstd frame with a content size and
 checksum. The last four bytes of the BINZ frame are `EB 69 B8 7E`.
 Concatenation preserves the frame-relative offsets.
